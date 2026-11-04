@@ -1,0 +1,7 @@
+torch>=2.1
+numpy
+opencv-python
+scipy
+ultralytics
+setuptools
+# tested with torch 2.11, numpy 2.4, opencv 4.13, scipy 1.17, ultralytics 8.4 (Python 3.11)

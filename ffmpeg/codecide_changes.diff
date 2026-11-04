@@ -1,0 +1,1323 @@
+diff --git a/libavcodec/avcodec.h b/libavcodec/avcodec.h
+index 780557710b..9595a68e0a 100644
+--- a/libavcodec/avcodec.h
++++ b/libavcodec/avcodec.h
+@@ -405,6 +405,16 @@ typedef struct RcOverride{
+  */
+ #define AV_CODEC_EXPORT_DATA_ENHANCEMENTS (1 << 4)
+ 
++/**
++ * Decoding only, H.264.
++ * Export compressed-domain signals as frame side data after each decoded frame:
++ *   AV_FRAME_DATA_H264_MB_TYPE  - macroblock type per MB (uint32_t[])
++ *   AV_FRAME_DATA_H264_CBP      - coded block pattern per MB (uint16_t[])
++ *   AV_FRAME_DATA_H264_NZC      - non-zero coefficient count per MB (uint8_t[], 48 per MB)
++ * NZC summed over all 48 sub-block positions gives a per-MB residual energy proxy.
++ */
++#define AV_CODEC_EXPORT_DATA_H264_CD (1 << 5)
++
+ /**
+  * The decoder will keep a reference to the frame and may reuse it later.
+  */
+diff --git a/libavcodec/h264_cabac.c b/libavcodec/h264_cabac.c
+index 703b27aa96..03eeafb70c 100644
+--- a/libavcodec/h264_cabac.c
++++ b/libavcodec/h264_cabac.c
+@@ -2391,6 +2391,8 @@ decode_intra_mb:
+     }
+     h->cur_pic.mb_type[mb_xy] = mb_type;
+ 
++    
++
+     if( cbp || IS_INTRA16x16( mb_type ) ) {
+         const uint8_t *scan, *scan8x8;
+         const uint32_t *qmul;
+diff --git a/libavcodec/h264_feature/h264_feature.c b/libavcodec/h264_feature/h264_feature.c
+new file mode 100644
+index 0000000000..068f6f2c5f
+--- /dev/null
++++ b/libavcodec/h264_feature/h264_feature.c
+@@ -0,0 +1,24 @@
++#include "h264_feature.h"
++#include <stdlib.h>
++#include <string.h>
++
++void ff_h264_feature_init(H264FeatureContext *fc, int mb_count)
++{
++    memset(fc, 0, sizeof(*fc));
++
++    fc->mb_type = calloc(mb_count, sizeof(int));
++    fc->cbp     = calloc(mb_count, sizeof(int));
++    fc->res_energy = calloc(mb_count, sizeof(int));
++
++    fc->mv[0] = calloc(mb_count, sizeof(int[2]));
++    fc->mv[1] = calloc(mb_count, sizeof(int[2]));
++}
++
++void ff_h264_feature_free(H264FeatureContext *fc)
++{
++    free(fc->mb_type);
++    free(fc->cbp);
++    free(fc->res_energy);
++    free(fc->mv[0]);
++    free(fc->mv[1]);
++}
+\ No newline at end of file
+diff --git a/libavcodec/h264_feature/h264_feature.h b/libavcodec/h264_feature/h264_feature.h
+new file mode 100644
+index 0000000000..e14a576e50
+--- /dev/null
++++ b/libavcodec/h264_feature/h264_feature.h
+@@ -0,0 +1,16 @@
++#ifndef AVCODEC_H264_FEATURE_H
++#define AVCODEC_H264_FEATURE_H
++
++#include <stdint.h>
++
++typedef struct H264FeatureContext {
++    int *mb_type;
++    int (*mv[2])[2];     // [list][mb][x/y]
++    int *cbp;
++    int *res_energy;
++} H264FeatureContext;
++
++void ff_h264_feature_init(H264FeatureContext *fc, int mb_count);
++void ff_h264_feature_free(H264FeatureContext *fc);
++
++#endif
+\ No newline at end of file
+diff --git a/libavcodec/h264_picture.c b/libavcodec/h264_picture.c
+index aa3d2629c8..77952b8748 100644
+--- a/libavcodec/h264_picture.c
++++ b/libavcodec/h264_picture.c
+@@ -25,7 +25,12 @@
+  * @author Michael Niedermayer <michaelni@gmx.at>
+  */
+ 
++#include <string.h>
++#include <stdio.h>
++
+ #include "libavutil/avassert.h"
++#include "libavutil/dict.h"
++#include "libavutil/mem.h"
+ #include "libavutil/emms.h"
+ #include "error_resilience.h"
+ #include "avcodec.h"
+@@ -223,6 +228,214 @@ int ff_h264_field_end(H264Context *h, H264SliceContext *sl, int in_setup)
+         }
+     }
+ 
++    /* Export compressed-domain signals as frame side data.
++     * Must be done before ff_thread_report_progress so that frame-threading
++     * consumers see the side data as soon as the frame is marked complete. */
++    if (!in_setup && !avctx->hwaccel && cur &&
++        !FIELD_PICTURE(h) &&
++        (avctx->export_side_data & AV_CODEC_EXPORT_DATA_H264_CD) &&
++        h->mb_width && h->mb_height) {
++        const int mb_w  = h->mb_width;
++        const int mb_h  = h->mb_height;
++        const int mb_st = h->mb_stride;
++        const int mb_n  = mb_w * mb_h;
++
++        if (h->extract_stats_only) {
++            int intra_mbs = 0, inter_mbs = 0, skip_mbs = 0;
++            long long total_nzc = 0;
++            long long qp_sum = 0;
++            int qp_count = 0;
++            int qp_min = -1;
++            int qp_max = -1;
++            char tmp[64];
++            uint8_t *hm_rle = NULL;
++            int hm_rle_len = 0;
++
++            if (cur->mb_type) {
++                for (int y = 0; y < mb_h; y++)
++                    for (int x = 0; x < mb_w; x++) {
++                        const uint32_t t = cur->mb_type[x + y * mb_st];
++                        if (IS_INTRA(t))
++                            intra_mbs++;
++                        else if (IS_SKIP(t) || IS_DIRECT(t))
++                            skip_mbs++;
++                        else
++                            inter_mbs++;
++                    }
++            }
++
++            if (h->non_zero_count) {
++                for (int y = 0; y < mb_h; y++)
++                    for (int x = 0; x < mb_w; x++) {
++                        const uint8_t *nz = h->non_zero_count[x + y * mb_st];
++                        for (int k = 0; k < 48; k++)
++                            total_nzc += nz[k];
++                    }
++            }
++
++            if (h->extract_heatmap && h->non_zero_count && mb_n > 0) {
++                uint8_t *tmp_rle = av_malloc((size_t)mb_n * 2);
++                if (tmp_rle) {
++                    int run_val = -1;
++                    int run_len = 0;
++
++                    for (int y = 0; y < mb_h; y++) {
++                        for (int x = 0; x < mb_w; x++) {
++                            const uint8_t *nz = h->non_zero_count[x + y * mb_st];
++                            int nzc_sum = 0;
++                            for (int k = 0; k < 48; k++)
++                                nzc_sum += nz[k];
++                            if (nzc_sum > 255)
++                                nzc_sum = 255;
++
++                            if (run_val < 0) {
++                                run_val = nzc_sum;
++                                run_len = 1;
++                            } else if (nzc_sum == run_val && run_len < 255) {
++                                run_len++;
++                            } else {
++                                tmp_rle[hm_rle_len++] = (uint8_t)run_val;
++                                tmp_rle[hm_rle_len++] = (uint8_t)run_len;
++                                run_val = nzc_sum;
++                                run_len = 1;
++                            }
++                        }
++                    }
++
++                    if (run_val >= 0) {
++                        tmp_rle[hm_rle_len++] = (uint8_t)run_val;
++                        tmp_rle[hm_rle_len++] = (uint8_t)run_len;
++                    }
++                    hm_rle = tmp_rle;
++                }
++            }
++
++            if (cur->qscale_table) {
++                for (int y = 0; y < mb_h; y++)
++                    for (int x = 0; x < mb_w; x++) {
++                        const int qp = cur->qscale_table[x + y * mb_st];
++                        if (qp_min < 0 || qp < qp_min)
++                            qp_min = qp;
++                        if (qp_max < 0 || qp > qp_max)
++                            qp_max = qp;
++                        qp_sum += qp;
++                        qp_count++;
++                    }
++            }
++
++            if (cur->f) {
++                snprintf(tmp, sizeof(tmp), "%d", intra_mbs);
++                av_dict_set(&cur->f->metadata, "lavc.h264.cd.intra_mbs", tmp, 0);
++                snprintf(tmp, sizeof(tmp), "%d", inter_mbs);
++                av_dict_set(&cur->f->metadata, "lavc.h264.cd.inter_mbs", tmp, 0);
++                snprintf(tmp, sizeof(tmp), "%d", skip_mbs);
++                av_dict_set(&cur->f->metadata, "lavc.h264.cd.skip_mbs", tmp, 0);
++                snprintf(tmp, sizeof(tmp), "%lld", total_nzc);
++                av_dict_set(&cur->f->metadata, "lavc.h264.cd.total_nzc", tmp, 0);
++                if (qp_count > 0) {
++                    snprintf(tmp, sizeof(tmp), "%.3f", (double)qp_sum / qp_count);
++                    av_dict_set(&cur->f->metadata, "lavc.h264.cd.qp_mean", tmp, 0);
++                    snprintf(tmp, sizeof(tmp), "%d", qp_min);
++                    av_dict_set(&cur->f->metadata, "lavc.h264.cd.qp_min", tmp, 0);
++                    snprintf(tmp, sizeof(tmp), "%d", qp_max);
++                    av_dict_set(&cur->f->metadata, "lavc.h264.cd.qp_max", tmp, 0);
++                }
++
++                if (hm_rle && hm_rle_len > 0) {
++                    static const char hex[] = "0123456789abcdef";
++                    char *hexbuf = av_malloc((size_t)hm_rle_len * 2 + 1);
++                    if (hexbuf) {
++                        for (int i = 0; i < hm_rle_len; i++) {
++                            const uint8_t b = hm_rle[i];
++                            hexbuf[2 * i]     = hex[(b >> 4) & 0xF];
++                            hexbuf[2 * i + 1] = hex[b & 0xF];
++                        }
++                        hexbuf[2 * hm_rle_len] = '\0';
++                        av_dict_set(&cur->f->metadata, "lavc.h264.cd.hm_rle_hex", hexbuf, 0);
++                        av_free(hexbuf);
++                    }
++                }
++            }
++
++            av_free(hm_rle);
++        } else {
++
++        /* Allocate all side-data buffers up front */
++        AVFrameSideData *sd_mbt  = NULL;
++        AVFrameSideData *sd_cbp  = NULL;
++        AVFrameSideData *sd_nzc  = NULL;
++        AVFrameSideData *sd_sums = NULL;
++        AVFrameSideData *sd_reng = NULL;
++
++        if (cur->mb_type) {
++            av_frame_remove_side_data(cur->f, AV_FRAME_DATA_H264_MB_TYPE);
++            sd_mbt = av_frame_new_side_data(cur->f, AV_FRAME_DATA_H264_MB_TYPE,
++                                            mb_n * sizeof(uint32_t));
++        }
++        if (h->cbp_table && h->export_cbp) {
++            av_frame_remove_side_data(cur->f, AV_FRAME_DATA_H264_CBP);
++            sd_cbp = av_frame_new_side_data(cur->f, AV_FRAME_DATA_H264_CBP,
++                                            mb_n * sizeof(uint16_t));
++        }
++        if (h->non_zero_count) {
++            const int export_raw_nzc = !h->extract_only;
++            av_frame_remove_side_data(cur->f, AV_FRAME_DATA_H264_NZC);
++            if (export_raw_nzc) {
++                sd_nzc = av_frame_new_side_data(cur->f, AV_FRAME_DATA_H264_NZC,
++                                                (size_t)mb_n * 48);
++            }
++            av_frame_remove_side_data(cur->f, AV_FRAME_DATA_H264_NZC_SUMS);
++            sd_sums = av_frame_new_side_data(cur->f, AV_FRAME_DATA_H264_NZC_SUMS,
++                                             (size_t)mb_n * sizeof(uint16_t));
++        }
++
++        if (h->mb_residual_energy && h->export_residual_energy) {
++            av_frame_remove_side_data(cur->f, AV_FRAME_DATA_H264_RESIDUAL_ENERGY);
++            sd_reng = av_frame_new_side_data(cur->f, AV_FRAME_DATA_H264_RESIDUAL_ENERGY,
++                                             (size_t)mb_n * sizeof(uint32_t));
++        }
++
++        /* Single pass over MB grid: MB type (row memcpy), NZC (row memcpy),
++         * NZC sums (per-MB inner loop), and CBP (row memcpy) together.
++         * Reduces to mb_h iterations instead of 3 × mb_h. */
++        for (int y = 0; y < mb_h; y++) {
++            const int row_off = y * mb_st;
++            const int dst_row = y * mb_w;
++
++            if (sd_mbt)
++                memcpy((uint32_t *)sd_mbt->data + dst_row,
++                       cur->mb_type + row_off,
++                       mb_w * sizeof(uint32_t));
++
++            if (sd_cbp)
++                memcpy((uint16_t *)sd_cbp->data + dst_row,
++                       h->cbp_table + row_off,
++                       mb_w * sizeof(uint16_t));
++
++            if (sd_nzc)
++                memcpy(sd_nzc->data + (size_t)dst_row * 48,
++                       h->non_zero_count[row_off],
++                       (size_t)mb_w * 48);
++
++            if (sd_sums) {
++                uint16_t *sums = (uint16_t *)sd_sums->data + dst_row;
++                for (int x = 0; x < mb_w; x++) {
++                    const uint8_t *nz = h->non_zero_count[row_off + x];
++                    uint16_t s = 0;
++                    for (int k = 0; k < 48; k++)
++                        s += nz[k];
++                    sums[x] = s;
++                }
++            }
++
++            if (sd_reng)
++                memcpy((uint32_t *)sd_reng->data + dst_row,
++                       h->mb_residual_energy + row_off,
++                       (size_t)mb_w * sizeof(uint32_t));
++        }
++        }
++    }
++
+     if (!in_setup && !h->droppable)
+         ff_thread_report_progress(&cur->tf, INT_MAX,
+                                   h->picture_structure == PICT_BOTTOM_FIELD);
+diff --git a/libavcodec/h264_slice.c b/libavcodec/h264_slice.c
+index 0ce8e46c72..8a2ac37716 100644
+--- a/libavcodec/h264_slice.c
++++ b/libavcodec/h264_slice.c
+@@ -316,8 +316,10 @@ static void color_frame(AVFrame *frame, const int c[4])
+         int bytes  = is_chroma ? AV_CEIL_RSHIFT(frame->width,  desc->log2_chroma_w) : frame->width;
+         int height = is_chroma ? AV_CEIL_RSHIFT(frame->height, desc->log2_chroma_h) : frame->height;
+         if (desc->comp[0].depth >= 9) {
+-            ((uint16_t*)dst)[0] = c[p];
+-            av_memcpy_backptr(dst + 2, 2, bytes - 2);
++            if (bytes >= 1)
++                ((uint16_t*)dst)[0] = c[p];
++            if (bytes >= 2)
++                av_memcpy_backptr(dst + 2, 2, 2 * (bytes - 1));
+             dst += frame->linesize[p];
+             for (int y = 1; y < height; y++) {
+                 memcpy(dst, frame->data[p], 2*bytes);
+@@ -1949,8 +1951,7 @@ static int h264_slice_init(H264Context *h, H264SliceContext *sl,
+ 
+     if (sl->slice_type_nos == AV_PICTURE_TYPE_B && !sl->direct_spatial_mv_pred)
+         ff_h264_direct_dist_scale_factor(h, sl);
+-    if (!h->setup_finished)
+-        ff_h264_direct_ref_list_init(h, sl);
++    ff_h264_direct_ref_list_init(h, sl);
+ 
+     if (h->avctx->skip_loop_filter >= AVDISCARD_ALL ||
+         (h->avctx->skip_loop_filter >= AVDISCARD_NONKEY &&
+@@ -2084,6 +2085,45 @@ int ff_h264_queue_decode_slice(H264Context *h, const H2645NAL *nal)
+         return 0;
+     }
+ 
++    /*
++     * Selective decode temporal stop: if we are past f_stop within this GOP,
++     * skip the entire slice (no MB parsing, no reconstruction).
++     * We return 0 (not an error) so the decoder continues to the next NAL.
++     */
++    if (h->selective_decode &&
++        sl->slice_type != AV_PICTURE_TYPE_I &&
++        sl->slice_type != AV_PICTURE_TYPE_SI &&
++        h->temporal_stop_frame >= 0 &&
++        h->frame_in_gop > h->temporal_stop_frame &&
++        (
++            /*
++             * Default mode keeps reference slices to preserve decoder state.
++             */
++            nal->ref_idc == 0 ||
++            /*
++             * Strict benchmark mode: skip all non-I/SI slices past f_stop.
++             */
++            h->strict_temporal_stop
++        )) {
++        /*
++         * At picture boundaries advance frame_in_gop so GOP tracking stays
++         * in sync even for fully skipped frames.
++         */
++        if (sl->first_mb_addr == 0 && h->current_slice == 0) {
++            h->frame_in_gop++;
++            if (h->frame_in_gop >= h->gop_size) {
++                h->frame_in_gop = 0;
++                h->current_gop_idx++;
++                av_freep(&h->roi_mask);  /* mask loader runs in h264dec.c */
++                h->temporal_stop_frame = -1;  /* reset; h264dec will reload */
++                h->gop_reload_pending = 1;    /* owe a reload for the new GOP */
++            }
++        }
++        h->frame_skipped_selective = 1;  /* signal decode_frame: clean skip, not an error */
++        sl->ref_count[0] = sl->ref_count[1] = 0;
++        return 0;
++    }
++
+     if (sl->first_mb_addr == 0 || !h->current_slice) {
+         if (h->setup_finished) {
+             av_log(h->avctx, AV_LOG_ERROR, "Too many fields\n");
+@@ -2561,6 +2601,111 @@ static void er_add_slice(H264SliceContext *sl,
+     }
+ }
+ 
++/**
++ * Check if a macroblock is in the spatial ROI mask.
++ * Caller must only call this when selective_decode is enabled and roi_mask != NULL.
++ * ROI mask: 0 = skip reconstruction, >0 = decode
++ */
++static inline int mb_in_roi(const H264Context *h, int mb_x, int mb_y)
++{
++    /* Direct array lookup — no bounds check needed (MB coords always valid) */
++    return h->roi_mask[mb_y * h->roi_mb_w + mb_x] > 0;
++}
++
++/*
++ * For masked-out inter MBs, copy co-located pixels from a reference frame.
++ * This avoids leaving output MBs uninitialized (green artifacts).
++ */
++static inline int selective_fill_mb_from_ref(const H264Context *h,
++                                             const H264SliceContext *sl)
++{
++    const H264Ref *ref = NULL;
++    uint8_t *dst_y;
++    uint8_t *dst_u;
++    uint8_t *dst_v;
++    const uint8_t *src_y;
++    const uint8_t *src_u;
++    const uint8_t *src_v;
++    int x = sl->mb_x;
++    int y = sl->mb_y;
++    int i;
++
++    if (sl->ref_count[0] > 0 && sl->ref_list[0][0].data[0])
++        ref = &sl->ref_list[0][0];
++    else if (sl->ref_count[1] > 0 && sl->ref_list[1][0].data[0])
++        ref = &sl->ref_list[1][0];
++    else
++        return 0;
++
++    /* Keep fallback simple; uncommon formats fall back to normal decode path. */
++    if (h->pixel_shift || CHROMA444(h))
++        return 0;
++
++    dst_y = h->cur_pic_ptr->f->data[0] + y * 16 * h->cur_pic_ptr->f->linesize[0] + x * 16;
++    src_y = ref->data[0] + y * 16 * ref->linesize[0] + x * 16;
++    for (i = 0; i < 16; i++)
++        memcpy(dst_y + i * h->cur_pic_ptr->f->linesize[0],
++               src_y + i * ref->linesize[0], 16);
++
++    dst_u = h->cur_pic_ptr->f->data[1] + y * 8 * h->cur_pic_ptr->f->linesize[1] + x * 8;
++    dst_v = h->cur_pic_ptr->f->data[2] + y * 8 * h->cur_pic_ptr->f->linesize[2] + x * 8;
++    src_u = ref->data[1] + y * 8 * ref->linesize[1] + x * 8;
++    src_v = ref->data[2] + y * 8 * ref->linesize[2] + x * 8;
++    for (i = 0; i < 8; i++) {
++        memcpy(dst_u + i * h->cur_pic_ptr->f->linesize[1],
++               src_u + i * ref->linesize[1], 8);
++        memcpy(dst_v + i * h->cur_pic_ptr->f->linesize[2],
++               src_v + i * ref->linesize[2], 8);
++    }
++
++    return 1;
++}
++
++/* Per-MB residual magnitude: sum of |dequantized luma coefficients| (L1) over
++ * the 16 luma 4x4 blocks, gated by the non-zero-count cache. A magnitude-aware,
++ * QP-normalized (dequantized) alternative to the NZC *count* (non_zero_count):
++ * it does not saturate at the count cap and is not biased toward high-frequency
++ * texture, so it is a truer proxy for how much motion-compensated prediction
++ * failed at that MB. Read from the transient coefficient buffer sl->mb right
++ * after MB decode (valid before hl_decode_mb, which is skipped for masked MBs
++ * or in extract_only mode). Exported as AV_FRAME_DATA_H264_RESIDUAL_ENERGY. */
++static av_always_inline void compute_mb_residual_energy(const H264Context *h,
++                                                        H264SliceContext *sl)
++{
++    const int mb_xy = sl->mb_xy;
++    uint32_t energy = 0;
++    int i, j;
++
++    if (!h->mb_residual_energy || !h->export_residual_energy)
++        return;
++
++    /* PCM MBs hold raw samples in sl->mb, not transform coefficients. */
++    if (IS_PCM(h->cur_pic.mb_type[mb_xy])) {
++        h->mb_residual_energy[mb_xy] = 0;
++        return;
++    }
++
++    if (h->pixel_shift) {
++        const int32_t *mb = (const int32_t *)sl->mb;
++        for (i = 0; i < 16; i++) {
++            if (!sl->non_zero_count_cache[scan8[i]])
++                continue;
++            for (j = 0; j < 16; j++)
++                energy += FFABS(mb[i * 16 + j]);
++        }
++    } else {
++        const int16_t *mb = (const int16_t *)sl->mb;
++        for (i = 0; i < 16; i++) {
++            if (!sl->non_zero_count_cache[scan8[i]])
++                continue;
++            for (j = 0; j < 16; j++)
++                energy += FFABS(mb[i * 16 + j]);
++        }
++    }
++
++    h->mb_residual_energy[mb_xy] = energy;
++}
++
+ static int decode_slice(struct AVCodecContext *avctx, void *arg)
+ {
+     H264SliceContext *sl = arg;
+@@ -2609,6 +2754,17 @@ static int decode_slice(struct AVCodecContext *avctx, void *arg)
+ 
+         ff_h264_init_cabac_states(h, sl);
+ 
++        /* Hoist slice-level selective decode flags out of the per-MB loop */
++        const int sel_force_full = h->selective_decode &&
++                       (sl->slice_type == AV_PICTURE_TYPE_I ||
++                        sl->slice_type == AV_PICTURE_TYPE_SI);
++        const int sel_skip_all = __builtin_expect(h->selective_decode, 0) &&
++                     !sel_force_full &&
++                                 h->temporal_stop_frame >= 0 &&
++                                 h->frame_in_gop > h->temporal_stop_frame;
++        const uint8_t *sel_mask = (h->selective_decode && !sel_skip_all && !sel_force_full)
++                                   ? h->roi_mask : NULL;
++
+         for (;;) {
+             int ret, eos;
+             if (sl->mb_x + sl->mb_y * h->mb_width >= sl->next_slice_idx) {
+@@ -2622,7 +2778,16 @@ static int decode_slice(struct AVCodecContext *avctx, void *arg)
+             ret = ff_h264_decode_mb_cabac(h, sl);
+ 
+             if (ret >= 0)
+-                ff_h264_hl_decode_mb(h, sl);
++                compute_mb_residual_energy(h, sl);
++            if (ret >= 0) {
++                if (!sel_skip_all && !h->extract_only) {
++                    if (!sel_mask || mb_in_roi(h, sl->mb_x, sl->mb_y)) {
++                        ff_h264_hl_decode_mb(h, sl);
++                    } else if (!selective_fill_mb_from_ref(h, sl)) {
++                        ff_h264_hl_decode_mb(h, sl);
++                    }
++                }
++            }
+ 
+             // FIXME optimal? or let mb_decode decode 16x32 ?
+             if (ret >= 0 && FRAME_MBAFF(h)) {
+@@ -2631,7 +2796,16 @@ static int decode_slice(struct AVCodecContext *avctx, void *arg)
+                 ret = ff_h264_decode_mb_cabac(h, sl);
+ 
+                 if (ret >= 0)
+-                    ff_h264_hl_decode_mb(h, sl);
++                    compute_mb_residual_energy(h, sl);
++                if (ret >= 0) {
++                    if (!sel_skip_all && !h->extract_only) {
++                        if (!sel_mask || mb_in_roi(h, sl->mb_x, sl->mb_y)) {
++                            ff_h264_hl_decode_mb(h, sl);
++                        } else if (!selective_fill_mb_from_ref(h, sl)) {
++                            ff_h264_hl_decode_mb(h, sl);
++                        }
++                    }
++                }
+                 sl->mb_y--;
+             }
+             eos = get_cabac_terminate(&sl->cabac);
+@@ -2640,7 +2814,7 @@ static int decode_slice(struct AVCodecContext *avctx, void *arg)
+                 sl->cabac.bytestream > sl->cabac.bytestream_end + 2) {
+                 er_add_slice(sl, sl->resync_mb_x, sl->resync_mb_y, sl->mb_x - 1,
+                              sl->mb_y, ER_MB_END);
+-                if (sl->mb_x >= lf_x_start)
++                if (!h->extract_only && sl->mb_x >= lf_x_start)
+                     loop_filter(h, sl, lf_x_start, sl->mb_x + 1);
+                 goto finish;
+             }
+@@ -2657,9 +2831,11 @@ static int decode_slice(struct AVCodecContext *avctx, void *arg)
+             }
+ 
+             if (++sl->mb_x >= h->mb_width) {
+-                loop_filter(h, sl, lf_x_start, sl->mb_x);
++                if (!h->extract_only)
++                    loop_filter(h, sl, lf_x_start, sl->mb_x);
+                 sl->mb_x = lf_x_start = 0;
+-                decode_finish_row(h, sl);
++                if (!h->extract_only)
++                    decode_finish_row(h, sl);
+                 ++sl->mb_y;
+                 if (FIELD_OR_MBAFF_PICTURE(h)) {
+                     ++sl->mb_y;
+@@ -2673,12 +2849,23 @@ static int decode_slice(struct AVCodecContext *avctx, void *arg)
+                         get_bits_count(&sl->gb), sl->gb.size_in_bits);
+                 er_add_slice(sl, sl->resync_mb_x, sl->resync_mb_y, sl->mb_x - 1,
+                              sl->mb_y, ER_MB_END);
+-                if (sl->mb_x > lf_x_start)
++                if (!h->extract_only && sl->mb_x > lf_x_start)
+                     loop_filter(h, sl, lf_x_start, sl->mb_x);
+                 goto finish;
+             }
+         }
+     } else {
++        /* Hoist slice-level selective decode flags out of the per-MB loop */
++        const int sel_force_full = h->selective_decode &&
++                       (sl->slice_type == AV_PICTURE_TYPE_I ||
++                        sl->slice_type == AV_PICTURE_TYPE_SI);
++        const int sel_skip_all = __builtin_expect(h->selective_decode, 0) &&
++                     !sel_force_full &&
++                                 h->temporal_stop_frame >= 0 &&
++                                 h->frame_in_gop > h->temporal_stop_frame;
++        const uint8_t *sel_mask = (h->selective_decode && !sel_skip_all && !sel_force_full)
++                                   ? h->roi_mask : NULL;
++
+         for (;;) {
+             int ret;
+ 
+@@ -2693,7 +2880,16 @@ static int decode_slice(struct AVCodecContext *avctx, void *arg)
+             ret = ff_h264_decode_mb_cavlc(h, sl);
+ 
+             if (ret >= 0)
+-                ff_h264_hl_decode_mb(h, sl);
++                compute_mb_residual_energy(h, sl);
++            if (ret >= 0) {
++                if (!sel_skip_all && !h->extract_only) {
++                    if (!sel_mask || mb_in_roi(h, sl->mb_x, sl->mb_y)) {
++                        ff_h264_hl_decode_mb(h, sl);
++                    } else if (!selective_fill_mb_from_ref(h, sl)) {
++                        ff_h264_hl_decode_mb(h, sl);
++                    }
++                }
++            }
+ 
+             // FIXME optimal? or let mb_decode decode 16x32 ?
+             if (ret >= 0 && FRAME_MBAFF(h)) {
+@@ -2701,7 +2897,16 @@ static int decode_slice(struct AVCodecContext *avctx, void *arg)
+                 ret = ff_h264_decode_mb_cavlc(h, sl);
+ 
+                 if (ret >= 0)
+-                    ff_h264_hl_decode_mb(h, sl);
++                    compute_mb_residual_energy(h, sl);
++                if (ret >= 0) {
++                    if (!sel_skip_all && !h->extract_only) {
++                        if (!sel_mask || mb_in_roi(h, sl->mb_x, sl->mb_y)) {
++                            ff_h264_hl_decode_mb(h, sl);
++                        } else if (!selective_fill_mb_from_ref(h, sl)) {
++                            ff_h264_hl_decode_mb(h, sl);
++                        }
++                    }
++                }
+                 sl->mb_y--;
+             }
+ 
+@@ -2714,9 +2919,11 @@ static int decode_slice(struct AVCodecContext *avctx, void *arg)
+             }
+ 
+             if (++sl->mb_x >= h->mb_width) {
+-                loop_filter(h, sl, lf_x_start, sl->mb_x);
++                if (!h->extract_only)
++                    loop_filter(h, sl, lf_x_start, sl->mb_x);
+                 sl->mb_x = lf_x_start = 0;
+-                decode_finish_row(h, sl);
++                if (!h->extract_only)
++                    decode_finish_row(h, sl);
+                 ++sl->mb_y;
+                 if (FIELD_OR_MBAFF_PICTURE(h)) {
+                     ++sl->mb_y;
+@@ -2749,7 +2956,7 @@ static int decode_slice(struct AVCodecContext *avctx, void *arg)
+                 if (get_bits_left(&sl->gb) == 0) {
+                     er_add_slice(sl, sl->resync_mb_x, sl->resync_mb_y,
+                                  sl->mb_x - 1, sl->mb_y, ER_MB_END);
+-                    if (sl->mb_x > lf_x_start)
++                    if (!h->extract_only && sl->mb_x > lf_x_start)
+                         loop_filter(h, sl, lf_x_start, sl->mb_x);
+ 
+                     goto finish;
+diff --git a/libavcodec/h264dec.c b/libavcodec/h264dec.c
+index ca65df2b84..6a3284d4a2 100644
+--- a/libavcodec/h264dec.c
++++ b/libavcodec/h264dec.c
+@@ -35,8 +35,13 @@
+ #include "libavutil/imgutils.h"
+ #include "libavutil/mem.h"
+ #include "libavutil/opt.h"
++#include "libavutil/time.h"
+ #include "libavutil/thread.h"
+ #include "libavutil/video_enc_params.h"
++#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <unistd.h>
+ 
+ #include "codec_internal.h"
+ #include "internal.h"
+@@ -48,6 +53,186 @@
+ #include "h264data.h"
+ #include "h264_ps.h"
+ #include "golomb.h"
++
++/* Forward declaration for selective decode mask loader */
++static int h264_load_gop_masks(H264Context *h, int gop_idx,
++                               uint8_t **out_mask, int *out_temporal_stop);
++
++static int h264_read_exact_fd(int fd, uint8_t *dst, int size, int timeout_ms)
++{
++    int off = 0;
++    while (off < size) {
++        if (timeout_ms > 0) {
++            struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
++            int pr = poll(&pfd, 1, timeout_ms);
++            if (pr == 0)
++                return 1; /* timeout */
++            if (pr < 0) {
++                if (errno == EINTR)
++                    continue;
++                return AVERROR(errno);
++            }
++        }
++
++        ssize_t r = read(fd, dst + off, size - off);
++        if (r == 0)
++            return 1; /* EOF/no writer */
++        if (r < 0) {
++            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
++                continue;
++            return AVERROR(errno);
++        }
++        off += (int)r;
++    }
++    return 0;
++}
++
++static int h264_load_gop_mask_from_pipe(H264Context *h, int gop_idx,
++                                        uint8_t **out_mask, int *out_temporal_stop)
++{
++    static const uint8_t kMagic[4] = { 'S', 'D', 'P', '1' };
++    uint8_t header[16];
++    int timeout_ms = h->mask_wait_timeout_ms;
++    int ret;
++
++    if (!h->decision_pipe_eff || !h->decision_pipe_eff[0])
++        return 1;
++
++    if (h->decision_pipe_fd < 0) {
++        int flags = O_RDONLY;
++        if (!h->wait_for_masks)
++            flags |= O_NONBLOCK;
++        h->decision_pipe_fd = open(h->decision_pipe_eff, flags);
++        if (h->decision_pipe_fd < 0) {
++            av_log(h->avctx, AV_LOG_DEBUG,
++                   "selective_decode: cannot open decision_pipe %s (%s)\n",
++                   h->decision_pipe_eff, strerror(errno));
++            return 1;
++        }
++    }
++
++    ret = h264_read_exact_fd(h->decision_pipe_fd, header, sizeof(header), timeout_ms);
++    if (ret != 0) {
++        if (ret > 0) {
++            av_log(h->avctx, AV_LOG_DEBUG,
++                   "selective_decode: no decision packet for GOP %d (pipe)\n", gop_idx);
++            return 1;
++        }
++        return ret;
++    }
++
++    if (memcmp(header, kMagic, 4) != 0) {
++        av_log(h->avctx, AV_LOG_WARNING,
++               "selective_decode: bad decision packet magic on pipe\n");
++        return 1;
++    }
++
++    int32_t pkt_gop = 0;
++    int32_t f_stop = -1;
++    int32_t mb_n_pkt = 0;
++    memcpy(&pkt_gop, header + 4, 4);
++    memcpy(&f_stop, header + 8, 4);
++    memcpy(&mb_n_pkt, header + 12, 4);
++
++    const int mb_n = h->roi_mb_h * h->roi_mb_w;
++    if (mb_n_pkt != mb_n) {
++        av_log(h->avctx, AV_LOG_WARNING,
++               "selective_decode: decision packet mb_n mismatch (got %d expected %d)\n",
++               mb_n_pkt, mb_n);
++        return 1;
++    }
++
++    uint8_t *mask = av_malloc(mb_n);
++    if (!mask)
++        return AVERROR(ENOMEM);
++
++    ret = h264_read_exact_fd(h->decision_pipe_fd, mask, mb_n, timeout_ms);
++    if (ret != 0) {
++        av_free(mask);
++        if (ret > 0)
++            return 1;
++        return ret;
++    }
++
++    if (pkt_gop != gop_idx) {
++        av_log(h->avctx, AV_LOG_WARNING,
++               "selective_decode: decision gop_idx mismatch (got %d expected %d), using received decision\n",
++               pkt_gop, gop_idx);
++    }
++
++    *out_mask = mask;
++    *out_temporal_stop = f_stop;
++    av_log(h->avctx, AV_LOG_VERBOSE,
++           "selective_decode: loaded GOP %d decision from pipe (f_stop=%d)\n",
++           pkt_gop, f_stop);
++    return 0;
++}
++
++static double h264_compute_roi_ratio(const uint8_t *mask, int mb_n)
++{
++    int i;
++    int roi_count = 0;
++
++    if (!mask || mb_n <= 0)
++        return 1.0;
++
++    for (i = 0; i < mb_n; i++)
++        roi_count += !!mask[i];
++
++    return (double)roi_count / (double)mb_n;
++}
++
++static void h264_append_gop_metrics(H264Context *h, int gop_idx, int frames_in_gop,
++                                    double decode_sec)
++{
++    FILE *fp;
++    long sz;
++
++    if (!h || !h->gop_metrics_file || frames_in_gop <= 0)
++        return;
++
++    fp = fopen(h->gop_metrics_file, "a+");
++    if (!fp)
++        return;
++
++    if (!fseek(fp, 0, SEEK_END)) {
++        sz = ftell(fp);
++        if (sz == 0) {
++            fprintf(fp, "gop_idx,frames_in_gop,selective_decode,f_stop,roi_ratio,decode_sec\n");
++        }
++    }
++
++    fprintf(fp, "%d,%d,%d,%d,%.6f,%.6f\n",
++            gop_idx,
++            frames_in_gop,
++            !!h->selective_decode,
++            h->temporal_stop_frame,
++            h->gop_roi_ratio,
++            decode_sec);
++    fclose(fp);
++}
++
++static void h264_update_skip_frame_fastpath(H264Context *h)
++{
++    AVCodecContext *avctx;
++    int want_skip;
++
++    if (!h || !h->avctx)
++        return;
++
++    avctx = h->avctx;
++    want_skip = h->skip_frame_base;
++
++    /* Strict benchmark mode: f_stop<=0 means decode only key/IDR frames. */
++    if (h->selective_decode && h->strict_temporal_stop && h->temporal_stop_frame <= 0)
++        want_skip = AVDISCARD_NONKEY;
++
++    if (avctx->skip_frame != want_skip)
++        avctx->skip_frame = want_skip;
++
++    h->selective_keyonly_fastpath = (want_skip == AVDISCARD_NONKEY);
++}
++
+ #include "hwaccel_internal.h"
+ #include "hwconfig.h"
+ #include "mpegutils.h"
+@@ -150,6 +335,7 @@ void ff_h264_free_tables(H264Context *h)
+     av_freep(&h->mvd_table[1]);
+     av_freep(&h->direct_table);
+     av_freep(&h->non_zero_count);
++    av_freep(&h->mb_residual_energy);
+     av_freep(&h->slice_table_base);
+     h->slice_table = NULL;
+     av_freep(&h->list_counts);
+@@ -194,6 +380,7 @@ int ff_h264_alloc_tables(H264Context *h)
+ 
+     if (!FF_ALLOCZ_TYPED_ARRAY(h->intra4x4_pred_mode,     row_mb_num * 8)  ||
+         !FF_ALLOCZ_TYPED_ARRAY(h->non_zero_count,         big_mb_num)      ||
++        !FF_ALLOCZ_TYPED_ARRAY(h->mb_residual_energy,     big_mb_num)      ||
+         !FF_ALLOCZ_TYPED_ARRAY(h->slice_table_base,       st_size)         ||
+         !FF_ALLOCZ_TYPED_ARRAY(h->cbp_table,              big_mb_num)      ||
+         !FF_ALLOCZ_TYPED_ARRAY(h->chroma_pred_mode_table, big_mb_num)      ||
+@@ -351,6 +538,24 @@ static void h264_free_pic(H264Context *h, H264Picture *pic)
+ static av_cold int h264_decode_end(AVCodecContext *avctx)
+ {
+     H264Context *h = avctx->priv_data;
++
++    avctx->skip_frame = h->skip_frame_base;
++
++    if (h->gop_metrics_file && h->gop_start_time_us > 0 && h->frame_in_gop > 0) {
++        int64_t now_us = av_gettime_relative();
++        double decode_sec = (double)(now_us - h->gop_start_time_us) / 1000000.0;
++        h264_append_gop_metrics(h, h->current_gop_idx, h->frame_in_gop, decode_sec);
++    }
++
++    /* Free ROI mask buffer */
++    if (h->roi_mask) {
++        av_freep(&h->roi_mask);
++        h->roi_mask = NULL;
++    }
++    if (h->decision_pipe_fd >= 0) {
++        close(h->decision_pipe_fd);
++        h->decision_pipe_fd = -1;
++    }
+     int i;
+ 
+     ff_h264_remove_all_refs(h);
+@@ -386,6 +591,10 @@ static av_cold int h264_decode_init(AVCodecContext *avctx)
+     H264Context *h = avctx->priv_data;
+     int ret;
+ 
++    h->skip_frame_base = avctx->skip_frame;
++    h->selective_keyonly_fastpath = 0;
++    h->decision_pipe_fd = -1;
++
+     ret = h264_init_context(avctx, h);
+     if (ret < 0)
+         return ret;
+@@ -429,6 +638,39 @@ static av_cold int h264_decode_init(AVCodecContext *avctx)
+                "Use it at your own risk\n");
+     }
+ 
++    /* Initialize GOP tracking/metrics state */
++    if (h->selective_decode || h->gop_metrics_file) {
++        h->current_gop_idx = 0;
++        h->frame_in_gop = 0;
++        h->gop_reload_pending = 0;
++        h->temporal_stop_frame = -1;  /* -1 means disabled/not set */
++        h->gop_start_time_us = av_gettime_relative();
++        h->gop_roi_ratio = 1.0;
++        if (!h->gop_size)
++            h->gop_size = 30;  /* Default GOP size */
++    }
++
++    /* Initialize selective decode if enabled */
++    if (h->selective_decode) {
++        h->roi_mask = NULL;
++        h->roi_mb_h = (avctx->height + 15) / 16;
++        h->roi_mb_w = (avctx->width + 15) / 16;
++        av_log(avctx, AV_LOG_VERBOSE,
++             "Selective decode enabled: MB grid %d x %d, GOP size %d, masks_dir=%s, decision_pipe=%s\n",
++               h->roi_mb_h, h->roi_mb_w, h->gop_size,
++             h->masks_dir ? h->masks_dir : "(none)",
++             h->decision_pipe ? h->decision_pipe : "(none)");
++        /* Load mask for GOP 0 */
++        h264_load_gop_masks(h, 0, &h->roi_mask, &h->temporal_stop_frame);
++        h->gop_roi_ratio = h264_compute_roi_ratio(h->roi_mask, h->roi_mb_h * h->roi_mb_w);
++        h264_update_skip_frame_fastpath(h);
++    }
++
++    if (h->gop_metrics_file) {
++        av_log(avctx, AV_LOG_INFO,
++               "GOP metrics logging enabled: %s\n", h->gop_metrics_file);
++    }
++
+     return 0;
+ }
+ 
+@@ -1016,6 +1258,128 @@ static int send_next_delayed_frame(H264Context *h, AVFrame *dst_frame,
+     return buf_index;
+ }
+ 
++/**
++ * Load per-GOP spatial masks and temporal stop frame.
++ * Called at GOP boundary to prepare ROI mask for next GOP.
++ *
++ * @param h H264Context with mb grid dimensions (roi_mb_h, roi_mb_w)
++ * @param gop_idx GOP index (0-based)
++ * @param out_mask Pointer to receive allocated uint8_t[mb_h * mb_w] array (or NULL)
++ * @param out_temporal_stop Pointer to receive temporal stop frame index (-1 if disabled)
++ * @return 0 on success, <0 on error, >0 if mask not available for this GOP
++ *
++ * FUTURE: This will be called by inference model with precomputed masks.
++ * Currently returns 0 with NULL mask (decode all regions).
++ */
++static int h264_load_gop_masks(H264Context *h, int gop_idx,
++                               uint8_t **out_mask, int *out_temporal_stop)
++{
++    *out_mask = NULL;
++    *out_temporal_stop = -1;
++
++    if (!h || !out_mask || !out_temporal_stop)
++        return AVERROR(EINVAL);
++
++    /* Resolve the effective pipe path without aliasing AVOption-owned strings.
++     * (Overwriting h->decision_pipe with an interior pointer of masks_dir makes
++     * av_opt_free() free() an invalid pointer at codec close.) */
++    if (h->decision_pipe && h->decision_pipe[0])
++        h->decision_pipe_eff = h->decision_pipe;
++    else if (h->masks_dir && !strncmp(h->masks_dir, "pipe:", 5) && h->masks_dir[5])
++        h->decision_pipe_eff = h->masks_dir + 5;
++    else
++        h->decision_pipe_eff = NULL;
++
++    if (h->decision_pipe_eff && h->decision_pipe_eff[0])
++        return h264_load_gop_mask_from_pipe(h, gop_idx, out_mask, out_temporal_stop);
++
++    /* No masks directory configured — fall back to full decode */
++    if (!h->masks_dir)
++        return 1;
++
++    /* Build file path: <masks_dir>/gop_XXXX.bin */
++    char path[4096];
++    snprintf(path, sizeof(path), "%s/gop_%04d.bin", h->masks_dir, gop_idx);
++
++    FILE *fp = NULL;
++    if (h->wait_for_masks) {
++        const int64_t wait_start_us = av_gettime_relative();
++        const int64_t wait_timeout_us = (h->mask_wait_timeout_ms < 0)
++                                      ? -1
++                                      : (int64_t)h->mask_wait_timeout_ms * 1000;
++        while (1) {
++            fp = fopen(path, "rb");
++            if (fp)
++                break;
++
++            if (wait_timeout_us == 0) {
++                av_log(h->avctx, AV_LOG_DEBUG,
++                       "selective_decode: no mask file %s, decoding fully\n", path);
++                return 1;
++            }
++            if (wait_timeout_us > 0 &&
++                (av_gettime_relative() - wait_start_us) >= wait_timeout_us) {
++                av_log(h->avctx, AV_LOG_WARNING,
++                       "selective_decode: mask wait timeout for %s, decoding fully\n", path);
++                return 1;
++            }
++            av_usleep(1000); /* 1ms poll interval */
++        }
++    } else {
++        fp = fopen(path, "rb");
++        if (!fp) {
++            /* No mask for this GOP — full decode (not an error) */
++            av_log(h->avctx, AV_LOG_DEBUG,
++                   "selective_decode: no mask file %s, decoding fully\n", path);
++            return 1;
++        }
++    }
++
++    /*
++     * Binary mask file format (gop_XXXX.bin):
++     *   Bytes 0-3:  int32_t f_stop    (little-endian; -1 = no temporal stop)
++     *   Bytes 4+:   uint8_t roi_mask[mb_h * mb_w]  (>0 = decode, 0 = skip)
++     *
++     * Generate from Python:
++     *   import numpy as np, struct
++     *   with open(f'gop_{idx:04d}.bin', 'wb') as f:
++     *       f.write(struct.pack('<i', int(f_stop)))
++     *       f.write(Y_spatial.astype(np.uint8).flatten().tobytes())
++     */
++    int32_t f_stop;
++    if (fread(&f_stop, sizeof(int32_t), 1, fp) != 1) {
++        av_log(h->avctx, AV_LOG_WARNING,
++               "selective_decode: failed to read f_stop from %s\n", path);
++        fclose(fp);
++        return 1;
++    }
++
++    int mb_n = h->roi_mb_h * h->roi_mb_w;
++    uint8_t *mask = av_malloc(mb_n);
++    if (!mask) {
++        fclose(fp);
++        return AVERROR(ENOMEM);
++    }
++
++    if ((int)fread(mask, 1, mb_n, fp) != mb_n) {
++        av_log(h->avctx, AV_LOG_WARNING,
++               "selective_decode: short read in %s (expected %d bytes)\n", path, mb_n);
++        av_free(mask);
++        fclose(fp);
++        return 1;
++    }
++
++    fclose(fp);
++
++    *out_mask = mask;
++    *out_temporal_stop = (int)f_stop;
++
++    av_log(h->avctx, AV_LOG_VERBOSE,
++           "selective_decode: loaded GOP %d mask (%dx%d MBs, f_stop=%d)\n",
++           gop_idx, h->roi_mb_w, h->roi_mb_h, f_stop);
++    return 0;
++}
++
+ static int h264_decode_frame(AVCodecContext *avctx, AVFrame *pict,
+                              int *got_frame, AVPacket *avpkt)
+ {
+@@ -1028,6 +1392,7 @@ static int h264_decode_frame(AVCodecContext *avctx, AVFrame *pict,
+     h->flags = avctx->flags;
+     h->setup_finished = 0;
+     h->nb_slice_ctx_queued = 0;
++    h->frame_skipped_selective = 0;
+ 
+     ff_h264_unref_picture(&h->last_pic_for_ec);
+ 
+@@ -1049,6 +1414,30 @@ static int h264_decode_frame(AVCodecContext *avctx, AVFrame *pict,
+                                             avctx->err_recognition, avctx);
+     }
+ 
++    /* If a GOP boundary was crossed while frames were being skipped (temporal
++     * stop / AVDISCARD), the slice path advanced current_gop_idx but could not
++     * reload the mask (the loader lives here). Settle the owed reload now,
++     * before decoding this packet's slices, so the new GOP starts with its
++     * mask and correct skip_frame fastpath state. */
++    if (h->selective_decode && h->gop_reload_pending) {
++        int64_t now_us = av_gettime_relative();
++        double decode_sec = (double)(now_us - h->gop_start_time_us) / 1000000.0;
++        h264_append_gop_metrics(h, h->current_gop_idx - 1, h->gop_size, decode_sec);
++        h->gop_start_time_us = now_us;
++
++        if (h->roi_mask)
++            av_freep(&h->roi_mask);
++        h264_load_gop_masks(h, h->current_gop_idx, &h->roi_mask,
++                            &h->temporal_stop_frame);
++        h->gop_roi_ratio = h264_compute_roi_ratio(h->roi_mask,
++                                                   h->roi_mb_h * h->roi_mb_w);
++        h264_update_skip_frame_fastpath(h);
++        h->gop_reload_pending = 0;
++        av_log(avctx, AV_LOG_DEBUG,
++               "Reloaded masks for GOP %d (skip-path boundary)\n",
++               h->current_gop_idx);
++    }
++
+     buf_index = decode_nal_units(h, avpkt->buf, buf, buf_size);
+     if (buf_index < 0)
+         return AVERROR_INVALIDDATA;
+@@ -1060,6 +1449,7 @@ static int h264_decode_frame(AVCodecContext *avctx, AVFrame *pict,
+ 
+     if (!(avctx->flags2 & AV_CODEC_FLAG2_CHUNKS) && (!h->cur_pic_ptr || !h->has_slice)) {
+         if (avctx->skip_frame >= AVDISCARD_NONREF ||
++            h->frame_skipped_selective ||
+             buf_size >= 4 && !memcmp("Q264", buf, 4))
+             return buf_size;
+         av_log(avctx, AV_LOG_ERROR, "no frame!\n");
+@@ -1076,6 +1466,38 @@ static int h264_decode_frame(AVCodecContext *avctx, AVFrame *pict,
+             ret = finalize_frame(h, pict, h->next_output_pic, got_frame);
+             if (ret < 0)
+                 return ret;
++
++            /* Track frame progression within GOP (for selective decode and/or metrics). */
++            if (*got_frame && (h->selective_decode || h->gop_metrics_file)) {
++                h->frame_in_gop++;
++                if (h->frame_in_gop >= h->gop_size) {
++                    int64_t now_us = av_gettime_relative();
++                    double decode_sec = (double)(now_us - h->gop_start_time_us) / 1000000.0;
++                    h264_append_gop_metrics(h, h->current_gop_idx, h->frame_in_gop, decode_sec);
++
++                    h->frame_in_gop = 0;
++                    h->current_gop_idx++;
++                    h->gop_start_time_us = now_us;
++
++                    if (h->selective_decode) {
++                        /* Free old mask if allocated */
++                        if (h->roi_mask)
++                            av_freep(&h->roi_mask);
++                        /* Load masks for next GOP */
++                        h264_load_gop_masks(h, h->current_gop_idx, &h->roi_mask,
++                                            &h->temporal_stop_frame);
++                        h->gop_roi_ratio = h264_compute_roi_ratio(h->roi_mask,
++                                                                   h->roi_mb_h * h->roi_mb_w);
++                        h264_update_skip_frame_fastpath(h);
++                        av_log(avctx, AV_LOG_DEBUG, "Loaded masks for GOP %d\n",
++                               h->current_gop_idx);
++                    } else {
++                        h->temporal_stop_frame = -1;
++                        h->gop_roi_ratio = 1.0;
++                        h264_update_skip_frame_fastpath(h);
++                    }
++                }
++            }
+         }
+     }
+ 
+@@ -1096,6 +1518,19 @@ static const AVOption h264_options[] = {
+     { "x264_build", "Assume this x264 version if no x264 version found in any SEI", OFFSET(x264_build), AV_OPT_TYPE_INT, {.i64 = -1}, -1, INT_MAX, VD },
+     { "skip_gray", "Do not return gray gap frames", OFFSET(skip_gray), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VD },
+     { "noref_gray", "Avoid using gray gap frames as references", OFFSET(noref_gray), AV_OPT_TYPE_BOOL, {.i64 = 1}, 0, 1, VD },
++    { "extract_only", "Skip pixel reconstruction (inverse quant/IDCT/MC); extract syntax side data only", OFFSET(extract_only), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VD },
++    { "extract_stats_only", "Export compact frame-level compressed-domain stats instead of full MB/NZC arrays", OFFSET(extract_stats_only), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VD },
++    { "extract_heatmap", "Export compact per-frame NZC heatmap payload (RLE hex metadata)", OFFSET(extract_heatmap), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VD },
++    { "export_cbp", "Export AV_FRAME_DATA_H264_CBP coded-block-pattern side data", OFFSET(export_cbp), AV_OPT_TYPE_BOOL, {.i64 = 1}, 0, 1, VD },
++    { "export_residual_energy", "Export AV_FRAME_DATA_H264_RESIDUAL_ENERGY (per-MB L1 of dequantized luma coefficients; magnitude-aware residual proxy)", OFFSET(export_residual_energy), AV_OPT_TYPE_BOOL, {.i64 = 1}, 0, 1, VD },
++    { "selective_decode", "Enable per-GOP spatial mask and temporal stop gating", OFFSET(selective_decode), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VD },
++    { "strict_temporal_stop", "When selective_decode is enabled, skip all non-I/SI slices after f_stop (benchmark mode)", OFFSET(strict_temporal_stop), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VD },
++    { "wait_for_masks", "When selective_decode is enabled, block at GOP boundaries until mask files are available", OFFSET(wait_for_masks), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VD },
++    { "mask_wait_timeout_ms", "Mask wait timeout in milliseconds (-1=infinite, 0=no wait)", OFFSET(mask_wait_timeout_ms), AV_OPT_TYPE_INT, {.i64 = 0}, -1, 600000, VD },
++    { "decision_pipe", "FIFO path for direct per-GOP decisions (packetized mask stream)", OFFSET(decision_pipe), AV_OPT_TYPE_STRING, {.str = ""}, .flags = VD },
++    { "gop_size", "GOP size in frames (default 30); used for frame tracking in selective decode", OFFSET(gop_size), AV_OPT_TYPE_INT, {.i64 = 30}, 1, 300, VD },
++    { "masks_dir", "Directory with per-GOP mask files (gop_XXXX.bin). Each file: 4-byte f_stop + mb_h*mb_w bytes of uint8 spatial mask.", OFFSET(masks_dir), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, VD },
++    { "gop_metrics_file", "Optional CSV file path to append per-GOP decode timings during continuous decode", OFFSET(gop_metrics_file), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, VD },
+     { NULL },
+ };
+ 
+diff --git a/libavcodec/h264dec.h b/libavcodec/h264dec.h
+index 74fd09dfaa..42213fc11e 100644
+--- a/libavcodec/h264dec.h
++++ b/libavcodec/h264dec.h
+@@ -392,6 +392,14 @@ typedef struct H264Context {
+ 
+     uint8_t (*non_zero_count)[48];
+ 
++    /**
++     * Per-MB residual magnitude: sum of |dequantized luma coefficients| (L1)
++     * over the 16 luma 4x4 blocks. Magnitude-aware, QP-normalized (dequantized)
++     * alternative to the non-zero-coefficient COUNT (non_zero_count). Filled
++     * during MB decode; exported as AV_FRAME_DATA_H264_RESIDUAL_ENERGY.
++     */
++    uint32_t *mb_residual_energy;
++
+ #define LIST_NOT_USED -1 // FIXME rename?
+ 
+     /**
+@@ -577,6 +585,40 @@ typedef struct H264Context {
+     int non_gray;                       ///< Did we encounter a intra frame after a gray gap frame
+     int noref_gray;
+     int skip_gray;
++
++    /* Compressed-domain extraction controls */
++    int extract_only;                   ///< Skip pixel reconstruction; parse syntax/side-data only
++    int extract_stats_only;             ///< Export frame-level CD stats only (no MB/NZC side-data arrays)
++    int extract_heatmap;                ///< Export compact NZC heatmap metadata in stats mode
++    int export_cbp;                     ///< Export AV_FRAME_DATA_H264_CBP side data
++    int export_residual_energy;         ///< Export AV_FRAME_DATA_H264_RESIDUAL_ENERGY side data (default 1)
++
++    /* Selective decode and ROI gating for per-GOP masks */
++    int selective_decode;               ///< Enable ROI-gated reconstruction and temporal stopping
++    int current_gop_idx;                ///< Current GOP index being decoded (0-based)
++    int frame_in_gop;                   ///< Current frame index within GOP (0-based)
++    int gop_reload_pending;             ///< Set when a GOP boundary was crossed on the skip path; mask reload owed
++    int frame_skipped_selective;        ///< Per-packet: set when the current frame was intentionally skipped by temporal stop
++    int gop_size;                       ///< GOP size in frames (e.g., 30)
++
++    int temporal_stop_frame;            ///< Frame index in GOP where reconstruction stops; -1 if disabled
++    int strict_temporal_stop;           ///< If enabled, skip all non-I/SI slices after temporal_stop_frame (benchmark mode)
++    int wait_for_masks;                 ///< If enabled, block at GOP boundary until mask file appears
++    int mask_wait_timeout_ms;           ///< Wait timeout in ms (-1 = infinite, 0 = no wait)
++    char *decision_pipe;                ///< Optional FIFO path for direct per-GOP decisions (no mask files)
++    const char *decision_pipe_eff;      ///< Resolved pipe path (decision_pipe or masks_dir+5); borrowed, never freed
++    int decision_pipe_fd;               ///< Open fd for decision_pipe, -1 when closed
++    int skip_frame_base;                ///< Original avctx->skip_frame at decoder init
++    int selective_keyonly_fastpath;     ///< 1 when skip_frame is temporarily forced to AVDISCARD_NONKEY
++    uint8_t *roi_mask;                  ///< Per-MB ROI mask for current GOP: [mb_h * mb_w], uint8
++    int roi_mb_h;                       ///< MB grid height = (frame_height + 15) / 16
++    int roi_mb_w;                       ///< MB grid width = (frame_width + 15) / 16
++    char *masks_dir;                    ///< Directory path for per-GOP mask files (gop_XXXX.bin)
++
++    /* Continuous-stream GOP metrics logging (no clip segmentation required) */
++    char *gop_metrics_file;             ///< Optional CSV path to append per-GOP decode timings
++    int64_t gop_start_time_us;          ///< Wall-clock start timestamp for current GOP decode
++    double gop_roi_ratio;               ///< ROI ratio for current GOP mask (0..1), 1.0 if full decode
+ } H264Context;
+ 
+ extern const uint16_t ff_h264_mb_sizes[4];
+diff --git a/libavutil/frame.h b/libavutil/frame.h
+index b755efc06b..ca9c2d08d9 100644
+--- a/libavutil/frame.h
++++ b/libavutil/frame.h
+@@ -268,6 +268,60 @@ enum AVFrameSideDataType {
+      * volume transform as specified in the SMPTE 2094-50 standard.
+      */
+     AV_FRAME_DATA_DYNAMIC_HDR_SMPTE_2094_APP5,
++
++    /**
++     * H.264 macroblock type per MB, exported by the H.264 decoder when
++     * AV_CODEC_EXPORT_DATA_H264_CD is set in export_side_data.
++     * The data is a uint32_t array of mb_width * mb_height elements in
++     * row-major order (no stride padding). Use the IS_INTRA(), IS_SKIP(),
++     * IS_DIRECT(), IS_INTER() macros from mpegutils.h to interpret values.
++     */
++    AV_FRAME_DATA_H264_MB_TYPE,
++
++    /**
++     * H.264 coded block pattern per MB, exported by the H.264 decoder when
++     * AV_CODEC_EXPORT_DATA_H264_CD is set in export_side_data.
++     * The data is a uint16_t array of mb_width * mb_height elements.
++     * Bit layout per entry: 0x100=luma DC non-null, 0x80/0x40=chroma DC,
++     * bits 4..7=chroma CBP, bits 0..3=luma CBP (one bit per 8x8 block).
++     */
++    AV_FRAME_DATA_H264_CBP,
++
++    /**
++     * H.264 non-zero coefficient count per MB, exported by the H.264 decoder
++     * when AV_CODEC_EXPORT_DATA_H264_CD is set in export_side_data.
++     * The data is a uint8_t array of mb_width * mb_height * 48 elements.
++     * For each MB, 48 consecutive bytes give the non-zero 4x4 coefficient
++     * count for each sub-block position (luma + chroma). The sum across all
++     * 48 positions is the per-MB residual energy proxy.
++     */
++    AV_FRAME_DATA_H264_NZC,
++
++    /**
++     * H.264 per-MB NZC sum, exported by the H.264 decoder when
++     * AV_CODEC_EXPORT_DATA_H264_CD is set in export_side_data.
++     * The data is a uint16_t array of mb_width * mb_height elements in
++     * row-major order. Each element is the sum of the 48 NZC sub-block
++     * counts for that MB (equivalent to summing across AV_FRAME_DATA_H264_NZC
++     * for the same MB). Use this instead of AV_FRAME_DATA_H264_NZC when only
++     * per-MB residual energy totals are needed, to avoid processing 48 bytes
++     * per MB.
++     */
++    AV_FRAME_DATA_H264_NZC_SUMS,
++
++    /**
++     * H.264 per-MB residual energy, exported by the H.264 decoder when
++     * AV_CODEC_EXPORT_DATA_H264_CD is set in export_side_data. The data is a
++     * uint32_t array of mb_width * mb_height elements in row-major order. Each
++     * element is the sum of the ABSOLUTE dequantized luma coefficients (L1)
++     * over the 16 luma 4x4 blocks of that MB. Unlike
++     * AV_FRAME_DATA_H264_NZC / _NZC_SUMS, which COUNT non-zero coefficients,
++     * this captures their MAGNITUDE and is QP-normalized (dequantized), so it
++     * is a truer proxy for how much motion-compensated prediction failed
++     * (residual energy) at that MB. Does not saturate at the NZC count cap and
++     * is not biased toward high-frequency texture.
++     */
++    AV_FRAME_DATA_H264_RESIDUAL_ENERGY,
+ };
+ 
+ enum AVActiveFormatDescription {
