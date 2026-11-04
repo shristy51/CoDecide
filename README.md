@@ -191,4 +191,11 @@ updated, so they can lag objects that move fast or away from the camera.
 
 ## Citation
 
-The BibTeX entry will be added once the paper is on arXiv.
+```bibtex
+@inproceedings{shah2027codecide,
+  title     = {CoDecide: Content-Adaptive Video Decoding for High-Throughput Video Analytics},
+  author    = {Shah, Shristy and Moeslund, Thomas B. and Nasrollahi, Kamal},
+  booktitle = {Proceedings of the IEEE/CVF Winter Conference on Applications of Computer Vision (WACV)},
+  year      = {2027}
+}
+```
