@@ -2,6 +2,7 @@
 
 Code for **CoDecide: Content-Adaptive Video Decoding for High-Throughput Video
 Analytics** (WACV 2027).
+[[arXiv]](https://arxiv.org/abs/2611.06455)
 
 CoDecide decides which frames of an H.264 video are worth decoding, using only
 the compressed bitstream. A small student network reads motion vectors, residual
@@ -199,3 +200,5 @@ updated, so they can lag objects that move fast or away from the camera.
   year      = {2027}
 }
 ```
+
+The paper is also on arXiv: [arXiv:2611.06455](https://arxiv.org/abs/2611.06455).
